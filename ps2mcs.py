@@ -4,12 +4,15 @@ import argparse
 import asyncio
 import json
 import os
+import stat
 import time
 import traceback
 
+from contextlib import suppress
 from enum import Enum
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 from dotenv import load_dotenv
 
 import aioftp
@@ -41,14 +44,16 @@ def main():
 
         start_time = time.perf_counter()
 
-        asyncio.run(sync_all(config['ftp_host'], config['uname'], config['pwd'], sync_targets))
+        succeeded = asyncio.run(sync_all(config['ftp_host'], config['uname'], config['pwd'], sync_targets))
 
         sync_time = (time.perf_counter() - start_time)
 
         print(f'Finished in {sync_time:.3f}s')
+        return 0 if succeeded else 1
     except Exception as e:
         print(f'Failed to sync: {e}')
         traceback.print_exc()
+        return 1
 
 def create_sync_targets(files_to_sync, sync_root, ms):
     targets = []
@@ -68,12 +73,16 @@ def read_sync_config(sync_file):
     return config.get('targets', [])
 
 async def sync_all(ftp_host, user, pwd, sync_targets):
+    succeeded = True
     try:
         async with aioftp.Client.context(ftp_host, user=user, password=pwd) as client:
             for i, target in enumerate(sync_targets):
-                await sync_file(client, target, i, len(sync_targets))
+                if not await sync_file(client, target, i, len(sync_targets)):
+                    succeeded = False
     except asyncio.CancelledError:
         print()
+        return False
+    return succeeded
 
 def format_timestamp(ts):
     # 'dd/mm/yyyy hh:mm:ss TZ'
@@ -107,9 +116,11 @@ async def sync_file(ftp, target, idx, total):
         elif operation == SyncOperation.UPLOAD:
             await upload_file(ftp, target.local_path, target.remote_path)
 
+        return True
     except Exception as e:
         print(f'Error syncing file {target.remote_path}: {e}')
         traceback.print_exc()
+        return False
 
 def print_sync_summary(target, idx, total, lmt, rmt, operation):
     status = f'{current_time()}: [{idx+1}/{total}] {format_timestamp(lmt)} {target.local_path.name} <--> {target.remote_path.name} {format_timestamp(rmt)} | '
@@ -154,21 +165,40 @@ async def download_file(ftp, remote_path, local_path, rmt):
     response = await ftp.command(f'size {remote_path}', '213')
     total_size = int(response[1][0].strip())
     downloaded = 0
+    local_path = Path(local_path)
+    staged_path = local_path.with_name(f'.ps2mcs-{uuid4().hex}.tmp')
+    staged_file = staged_path.open('xb')
     
-    with open(local_path, "wb") as local_file:
-        async with ftp.download_stream(remote_path) as stream:
-            async for block in stream.iter_by_block():
-                local_file.write(block)
-                downloaded += len(block)
+    try:
+        with staged_file:
+            async with ftp.download_stream(remote_path) as stream:
+                async for block in stream.iter_by_block():
+                    staged_file.write(block)
+                    downloaded += len(block)
 
-                if not config['basic']:
-                    print_progress(downloaded, total_size)
+                    if not config['basic'] and total_size > 0:
+                        print_progress(downloaded, total_size)
+
+        if downloaded != total_size:
+            raise OSError(f'Expected {total_size} bytes from {remote_path}, received {downloaded}')
+
+        # Keep existing images accessible to the same user, including on Docker bind mounts.
+        if os.name == 'posix' and local_path.exists():
+            original = local_path.stat()
+            staged = staged_path.stat()
+            if (staged.st_uid, staged.st_gid) != (original.st_uid, original.st_gid):
+                os.chown(staged_path, original.st_uid, original.st_gid)
+            staged_path.chmod(stat.S_IMODE(original.st_mode))
+
+        os.utime(staged_path, (rmt, rmt))
+        staged_path.replace(local_path)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            staged_path.unlink()
+        raise
 
     summary = '' if not config['basic'] else f'{current_time()}: Downloaded {total_size} bytes to {local_path}'
     print(summary)
-
-    # Update local timestamp so it reflects the remote time
-    os.utime(local_path, (rmt, rmt))
 
 async def get_remote_modified_time(ftp, filename):
     response = await ftp.command(f'MDTM {filename}', '213') # '213 YYYYMMDDHHMMSS'
@@ -221,4 +251,4 @@ def read_args():
     return parser.parse_args()
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
