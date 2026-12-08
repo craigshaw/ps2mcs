@@ -21,7 +21,7 @@ from progress import print_progress
 from mapping.flat import FlatMappingStrategy, InvalidTargetFormatError
 from sync_target import SyncTarget
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 
 class SyncOperation(Enum):
     UPLOAD = "upload"
